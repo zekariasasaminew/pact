@@ -22,6 +22,7 @@ sha2.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 schemars.workspace = true
+sysinfo.workspace = true
 axum = { version = "0.8", optional = true, default-features = false, features = ["http1", "tokio"] }
 tokio-util = { version = "0.7", optional = true }
 
