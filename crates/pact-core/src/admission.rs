@@ -48,6 +48,11 @@ impl AdmissionPolicy {
     /// at 0.3-0.45 GB plus the 1.5-1.9 GB test run or build it later
     /// triggers (issue #320).
     pub const PROCESS_LANE_RESERVE_MB: u64 = 1200;
+    /// Reserve for a `pact run` lane that is its own agent CLI process
+    /// (issue #480): the agent alone, at the top of the measured
+    /// 0.3-0.45 GB. `run` briefs its lanes to check only through
+    /// `run_check`, which accounts for check memory itself.
+    pub const RUN_PROCESS_LANE_RESERVE_MB: u64 = 450;
     /// Reserve for a lane that is a session inside a shared agent process
     /// (issue #332). The agent's own memory is shared across lanes, so
     /// what a lane still grows into is its test run or build. Measured in
@@ -64,6 +69,14 @@ impl AdmissionPolicy {
         match runtime {
             crate::LaneRuntime::Acp => Self::ACP_LANE_RESERVE_MB,
             crate::LaneRuntime::Process | crate::LaneRuntime::Auto => Self::PROCESS_LANE_RESERVE_MB,
+        }
+    }
+
+    /// `default_per_lane_reserve_mb` for the lanes of a `pact run`.
+    pub fn default_run_lane_reserve_mb(runtime: crate::LaneRuntime) -> u64 {
+        match runtime {
+            crate::LaneRuntime::Acp => Self::ACP_LANE_RESERVE_MB,
+            crate::LaneRuntime::Process | crate::LaneRuntime::Auto => Self::RUN_PROCESS_LANE_RESERVE_MB,
         }
     }
 
@@ -383,6 +396,16 @@ mod tests {
         assert_eq!(suggested_units(&acp, 64_000, 64), MAX_AUTO_UNITS, "a huge machine stops at the cap");
         assert_eq!(suggested_units(&policy_with_reserve(8, 0, 0), 64_000, 4), 4, "no memory bound: cores decide");
         assert_eq!(suggested_units(&acp, 64_000, 0), MIN_AUTO_UNITS, "zero cores reported is treated as one, then clamped up");
+    }
+
+    /// Issue #480: 3082 MB free under the default 1500 MB floor held two
+    /// process lanes at 1200 each; `run`'s reserve holds four.
+    #[test]
+    fn run_process_lanes_reserve_the_agent_and_not_its_checks() {
+        let units = |reserve| suggested_units(&policy_with_reserve(usize::MAX, 1500, reserve), 3082, 12);
+        assert_eq!(units(AdmissionPolicy::default_per_lane_reserve_mb(crate::LaneRuntime::Process)), 2);
+        assert_eq!(units(AdmissionPolicy::default_run_lane_reserve_mb(crate::LaneRuntime::Process)), 4);
+        assert_eq!(AdmissionPolicy::default_run_lane_reserve_mb(crate::LaneRuntime::Acp), AdmissionPolicy::ACP_LANE_RESERVE_MB);
     }
 
     #[test]

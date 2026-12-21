@@ -505,6 +505,9 @@ enum Command {
         min_free_mem_mb: Option<u64>,
         #[arg(long)]
         stagger_ms: Option<u64>,
+        /// Same as on spawn-many, except that `process` lanes default to
+        /// 450: `run` sends their checks through `run_check`, which
+        /// accounts for check memory itself (issue #480).
         #[arg(long)]
         per_lane_reserve_mb: Option<u64>,
         /// Same as on spawn-many: most `run_check` commands running at
@@ -1333,7 +1336,7 @@ fn main() -> Result<()> {
             let min_free_mem_mb = min_free_mem_mb.or(config.default_min_free_mem_mb()).unwrap_or(1500);
             let per_lane_reserve_mb = per_lane_reserve_mb
                 .or(config.default_per_lane_reserve_mb())
-                .unwrap_or_else(|| pact_core::AdmissionPolicy::default_per_lane_reserve_mb(runtime));
+                .unwrap_or_else(|| pact_core::AdmissionPolicy::default_run_lane_reserve_mb(runtime));
             // Issue #356: unless told otherwise, ask the planner for as many
             // units as this machine can run at once, and let that many run.
             let max_units = match max_units {
@@ -2769,7 +2772,7 @@ fn run_init(repo_root: &Path, force: bool, register_skill: bool) -> Result<()> {
          # max_concurrent = 2  # spawn-many: agents running at once (workspace prep is not counted)\n\
          # min_free_mem_mb = 1500  # spawn-many: wait for this much free memory before each launch; 0 disables\n\
          # stagger_ms = 2000  # spawn-many: minimum gap between two launches\n\
-         # per_lane_reserve_mb = 1200  # spawn-many: memory each running agent is reserved to grow into; default 1200 (process) or 400 (acp); 0 disables\n\
+         # per_lane_reserve_mb = 1200  # run/spawn-many: memory each running agent is reserved to grow into; default 400 (acp), 450 (process, run) or 1200 (process, spawn-many); 0 disables\n\
          # check_slots = 2  # run/spawn-many: run_check commands (lane tests, type-checks, lints) running at once on this machine\n\
          # runtime = \"auto\"  # auto (acp when every agent in the batch supports it, else process), process, or acp\n\
          # prepare = [\"npx next typegen\"]  # shell commands run in every new workspace after dependency prep, for generated gitignored files\n\
