@@ -384,7 +384,9 @@ together (measured: 8 lanes into 5 GB free drove a 14 GB laptop to 112 MB
 free). Its default follows `--runtime` (issue #332): 1200 MB for
 `process` lanes, 400 MB for `acp` lanes, whose agent memory is shared
 and which only grow into their own test runs (measured: 8 ACP lanes
-peaked at 3.9 GB together with 3.3 GB still free). A task that
+peaked at 3.9 GB together with 3.3 GB still free). `pact run` defaults
+`process` lanes to 450 MB, the agent alone, because it sends their checks
+through `run_check`, which accounts for check memory (below). A task that
 can't launch yet says `queued: ...` in the stream every 15 s and waits;
 on a machine short of memory that can mean zero agents running until
 something frees up, which is the point (measured per-process peaks on a
@@ -401,7 +403,10 @@ lints through the `run_check` coordination tool, which runs the command
 only while one of `--check-slots` machine-wide slots is free (default 2)
 and queues it otherwise; the slots are shared by every pact process on
 the machine, so two batches do not double the number of test suites
-running at once. `run_check` runs the command in the lane's tree with
+running at once. A check starts beside running ones only when free memory
+holds 1900 MB for each of them and for itself; one with nothing else
+running always starts. The `PACT_CHECK_RESERVE_MB` environment variable
+changes that figure, and 0 turns the memory test off. `run_check` runs the command in the lane's tree with
 `CI=true` and stdin closed, kills its whole process tree at its timeout
 (default 10 minutes, at most 30), and returns the exit code, how long it
 waited and ran, and the last 200 lines of output. `--check-slots` is on

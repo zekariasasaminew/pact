@@ -2,8 +2,10 @@
 //! only while one of N machine-wide check slots is free. A slot is an OS
 //! file lock on `<coord root>/check-slots/slot-<i>.lock`, so every pact
 //! process on the machine shares the same N and a crashed holder frees
-//! its slot. See docs/design/coord.md ("run_check and check slots").
+//! its slot. A check joins running ones only when memory has room for
+//! all of them. See docs/design/coord.md ("run_check and check slots").
 
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::sync::Mutex;
@@ -14,9 +16,13 @@ use serde::Serialize;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 pub const DEFAULT_CHECK_SLOTS: usize = 2;
+/// Memory (MiB) one check is expected to need at its peak: a measured
+/// test run or build takes 1.5-1.9 GB (issue #320).
+pub const DEFAULT_CHECK_RESERVE_MB: u64 = 1900;
 pub const DEFAULT_TIMEOUT_SECONDS: u64 = 600;
 pub const MAX_TIMEOUT_SECONDS: u64 = 1800;
 pub(crate) const CHECK_SLOTS_DIR: &str = "check-slots";
+const CHECK_RESERVE_ENV: &str = "PACT_CHECK_RESERVE_MB";
 
 const SLOT_POLL: Duration = Duration::from_millis(500);
 const DRAIN_GRACE: Duration = Duration::from_secs(2);
@@ -45,7 +51,7 @@ pub struct CheckReport {
 pub(crate) async fn run_check(slot_dir: &Path, slots: usize, command: &str, cwd: &Path, timeout: Duration) -> Result<CheckReport> {
     let slots = slots.max(1);
     let queued = Instant::now();
-    let _slot = acquire_slot(slot_dir, slots).await?;
+    let _slot = acquire_slot(slot_dir, slots, check_reserve_mb()).await?;
     let waited_ms = queued.elapsed().as_millis() as u64;
     let started = Instant::now();
     let (status, timed_out, output) = run_command(command, cwd, timeout).await?;
@@ -59,27 +65,64 @@ pub(crate) async fn run_check(slot_dir: &Path, slots: usize, command: &str, cwd:
     })
 }
 
-async fn acquire_slot(dir: &Path, slots: usize) -> Result<std::fs::File> {
+fn check_reserve_mb() -> u64 {
+    std::env::var(CHECK_RESERVE_ENV).ok().and_then(|value| value.trim().parse().ok()).unwrap_or(DEFAULT_CHECK_RESERVE_MB)
+}
+
+fn available_memory_mb() -> u64 {
+    let mut system = sysinfo::System::new();
+    system.refresh_memory();
+    system.available_memory() / (1024 * 1024)
+}
+
+/// Whether one more check may start beside `running` others. The first
+/// always may, so checks make progress on any machine. The running ones
+/// are counted in full because they may not have grown yet.
+fn has_room(running: usize, reserve_mb: u64, available_mb: u64) -> bool {
+    running == 0 || available_mb >= (running as u64 + 1).saturating_mul(reserve_mb)
+}
+
+async fn acquire_slot(dir: &Path, slots: usize, reserve_mb: u64) -> Result<File> {
     std::fs::create_dir_all(dir).with_context(|| format!("creating the check slot directory {}", dir.display()))?;
     loop {
-        for index in 0..slots {
-            let path = dir.join(format!("slot-{index}.lock"));
-            let file = std::fs::OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .write(true)
-                .open(&path)
-                .with_context(|| format!("opening check slot {}", path.display()))?;
-            match file.try_lock() {
-                Ok(()) => return Ok(file),
-                Err(std::fs::TryLockError::WouldBlock) => {}
-                Err(std::fs::TryLockError::Error(err)) => {
-                    return Err(err).with_context(|| format!("locking check slot {}", path.display()));
-                }
-            }
+        if let Some(slot) = try_slot(dir, slots, |running| has_room(running, reserve_mb, available_memory_mb()))? {
+            return Ok(slot);
         }
         tokio::time::sleep(SLOT_POLL).await;
     }
+}
+
+/// Takes a free slot if `room` allows a check beside the ones already
+/// running. `gate.lock` makes counting them and taking the slot one step
+/// across processes; it is never held across an await.
+fn try_slot(dir: &Path, slots: usize, room: impl Fn(usize) -> bool) -> Result<Option<File>> {
+    let gate = open_lock(&dir.join("gate.lock"))?;
+    gate.lock().context("locking the check slot gate")?;
+    let mut mine = None;
+    let mut running = 0;
+    for index in 0..slots {
+        let path = dir.join(format!("slot-{index}.lock"));
+        let file = open_lock(&path)?;
+        match file.try_lock() {
+            Ok(()) => {
+                mine.get_or_insert(file);
+            }
+            Err(std::fs::TryLockError::WouldBlock) => running += 1,
+            Err(std::fs::TryLockError::Error(err)) => {
+                return Err(err).with_context(|| format!("locking check slot {}", path.display()));
+            }
+        }
+    }
+    Ok(mine.filter(|_| room(running)))
+}
+
+fn open_lock(path: &Path) -> Result<File> {
+    std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)
+        .with_context(|| format!("opening check slot {}", path.display()))
 }
 
 fn shell(command: &str) -> tokio::process::Command {
@@ -226,6 +269,34 @@ fn tail(text: &str, already_cut: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_check_joins_running_ones_only_when_memory_holds_them_all() {
+        assert!(has_room(0, 1900, 0), "the first check always starts");
+        assert!(!has_room(1, 1900, 3799));
+        assert!(has_room(1, 1900, 3800));
+        assert!(!has_room(2, 1900, 3800));
+        assert!(has_room(1, 0, 0), "a zero reserve disables the memory check");
+    }
+
+    /// The count must not depend on which slot is free: slot 0 opening up
+    /// while slot 1 is still held is one running check, not none.
+    #[test]
+    fn try_slot_counts_every_held_slot_and_takes_nothing_without_room() {
+        let dir = std::env::temp_dir().join(format!("pact-try-slot-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let alone = |running: usize| running == 0;
+
+        let first = try_slot(&dir, 2, alone).unwrap().expect("nothing is running");
+        assert!(try_slot(&dir, 2, alone).unwrap().is_none(), "no room beside the first");
+        let second = try_slot(&dir, 2, |_| true).unwrap().expect("a slot is free and there is room");
+        assert!(try_slot(&dir, 2, |_| true).unwrap().is_none(), "both slots are held");
+        drop(first);
+        assert!(try_slot(&dir, 2, alone).unwrap().is_none(), "slot 0 is free but slot 1 still runs a check");
+        drop(second);
+        assert!(try_slot(&dir, 2, alone).unwrap().is_some());
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn tail_stops_at_the_character_cap_and_counts_lines_dropped_before_it() {

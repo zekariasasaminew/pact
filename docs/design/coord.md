@@ -8,7 +8,7 @@
 - `claim_files` always records the claim and returns `accepted: true` with `has_conflicts` and the `conflicts` list. `fail_on_conflict: true` instead returns an error before writing anything (#162). Claims are deduplicated per holder and pattern, `ttl_seconds` is bounded to (0, 24h] (default 15 min), and release matches by exact pattern or by glob overlap on disk (#31, #32, #36, #30). A literal path that does not exist yet resolves to itself so two agents claiming the same new file still conflict (#235). `list_claims` returns every active lease (#149).
 - Messages use per-agent read cursors, so broadcasts reach each recipient once. `check_messages` skips the caller's own broadcasts (#25).
 - Handoffs follow a Contract Net shape: `pending` to `accepted`, `rejected`, `narrowed` (with `narrowed_files`), `expired` or `cancelled`. Nothing blocks, callers poll. Rows mutate in place, so the cursor tracks `activity_seq`, not row id. Expiry is lazy, a requester only sees its own request once it leaves `pending`, and `pact teardown` cancels pending requests addressed to the removed workspace (#163).
-- `run_check { command, timeout_seconds? }` is the one tool that waits (#461). It takes one of N machine-wide check slots, OS file locks on `<coord root>/check-slots/slot-<i>.lock` shared by every pact process (and skipped by `pact gc`), polling every 500 ms while all are held, then runs the command through `cmd /S /C` or `sh -c` in the lane's tree with `CI=true` and stdin closed, and kills the process tree at the timeout (default 600 s, at most 1800). It returns `exit_code`, `timed_out`, `waited_ms`, `ran_ms`, `slots` and the last 200 lines (20,000 characters) of combined output; a failing check is a normal result. N comes from `--check-slots` on `run`/`spawn-many`, `defaults.check_slots`, `PACT_CHECK_SLOTS`, then 2, and reaches `mcp-serve` as `--check-slots` and the HTTP server as an argument. Each call logs a `check` operation.
+- `run_check { command, timeout_seconds? }` is the one tool that waits (#461). It takes one of N machine-wide check slots, OS file locks on `<coord root>/check-slots/slot-<i>.lock` shared by every pact process (and skipped by `pact gc`), polling every 500 ms while all are held or while free memory does not hold 1900 MB for each running check and this one (#480; `PACT_CHECK_RESERVE_MB`, and a lone check always starts), then runs the command through `cmd /S /C` or `sh -c` in the lane's tree with `CI=true` and stdin closed, and kills the process tree at the timeout (default 600 s, at most 1800). It returns `exit_code`, `timed_out`, `waited_ms`, `ran_ms`, `slots` and the last 200 lines (20,000 characters) of combined output; a failing check is a normal result. N comes from `--check-slots` on `run`/`spawn-many`, `defaults.check_slots`, `PACT_CHECK_SLOTS`, then 2, and reaches `mcp-serve` as `--check-slots` and the HTTP server as an argument. Each call logs a `check` operation.
 
 **Transports.** The process runtime launches `pact mcp-serve` per agent over stdio. A line-level shim answers any request before `initialize` with -32601 so Copilot's `server/discover` probe does not kill the handshake (#291). The ACP runtime instead runs `pact_coord::http::serve` inside the orchestrating process: one Streamable HTTP server on `127.0.0.1:0`, one route `/lanes/<agent-id>` per lane added with `add_lane`, so identity comes from the URL and the model never chooses it (#329).
 
@@ -920,3 +920,21 @@ start, matching the other tools' convention. N is a server parameter
 resolves it from `pact.toml` and the environment like `run`, as does an
 `mcp-serve` started without the flag (the SDKs); `pact fleet` and `pact
 ui` use the default.
+
+### `run_check` waits for memory as well as a slot (issue #480)
+
+Two slots bounded how many checks run, not what they use: two at the
+measured 1.5-1.9 GB do not fit on a laptop with 3 GB free. A check now
+joins `running` others only when available memory is at least
+`(running + 1) * 1900` MiB. Running checks are counted in full although
+part of their memory is already gone from the available figure, because a
+check that started a second ago has not grown yet; the error is toward
+running one at a time. A check with nothing else running always starts,
+so a machine short of memory serializes checks and never deadlocks.
+
+The count has to be exact whichever slot is free (slot 0 can open while
+slot 1 is still held), so a caller probes every slot while holding
+`gate.lock` in the same directory. The gate is a blocking lock held for
+the probe and one memory reading, never across an await.
+`PACT_CHECK_RESERVE_MB` overrides the 1900 and 0 disables the test, which
+is what `.cargo/config.toml` sets so tests do not depend on free memory.

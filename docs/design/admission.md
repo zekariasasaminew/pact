@@ -12,13 +12,13 @@ The decision is a pure function, `decide(running, policy, available_mb)`:
 
 `acquire` wraps `decide` in a mutex and condvar loop that re-checks every 5 s, or sooner when a slot is released, and repeats a "queued: ..." phase event at most every 15 s. Claiming a slot also reserves `next_allowed = max(now, next_allowed) + stagger`, so two waiters that both see room still launch `stagger` apart. Zero admissions is a valid state: a machine below the floor keeps lanes queued rather than paging, and Ctrl-C is the escape.
 
-Defaults, from `AdmissionPolicy::for_runtime`: `max_concurrent` 2, `min_free_mem_mb` 1500, `stagger` 2000 ms. The per-lane reserve depends on the runtime (#320, #332): 1200 MiB for `process` lanes (an agent CLI plus the test run it triggers later) and 400 MiB for `acp` lanes (the agent process is shared, so a lane only grows by its own test run or build). The CLI picks the reserve default after `auto` resolves to a runtime, and only when neither the flag nor `pact.toml` sets one. All four values are `spawn-many` flags and `pact.toml` `[defaults]` keys.
+Defaults, from `AdmissionPolicy::for_runtime`: `max_concurrent` 2, `min_free_mem_mb` 1500, `stagger` 2000 ms. The per-lane reserve depends on the runtime (#320, #332): 1200 MiB for `process` lanes (an agent CLI plus the test run it triggers later) and 400 MiB for `acp` lanes (the agent process is shared, so a lane only grows by its own test run or build). `pact run` lowers the `process` figure to 450 MiB, because its lanes check through `run_check`, which accounts for check memory (#480). The CLI picks the reserve default after `auto` resolves to a runtime, and only when neither the flag nor `pact.toml` sets one. All four values are `spawn-many` flags and `pact.toml` `[defaults]` keys.
 
 The same arithmetic sizes `pact run` plans (#356): `lanes_that_fit` counts the lanes whose reserves fit above the floor, plus one, exactly as `decide` will at launch time. `suggested_units` caps that by logical cores and clamps it to 2..16.
 
 Limits kept on purpose: no cap on a test runner's own parallelism, no coordination across two concurrent `pact` invocations on different repos (each batch has its own `Admission`, except `pact fleet`, which shares one across repositories), and no steady-state governor that pauses a lane that outgrows its reserve. The reserve is a projection and double-counts a lane that has already grown, which errs toward fewer lanes.
 
-Concurrent checks, the memory peaks #320 measured, are bounded separately and machine-wide: lanes run their tests, type-checks and lints through pact-coord's `run_check`, which waits for one of `--check-slots` OS-lock slots (default 2) shared by every pact process (#461, see coord.md). That is what #320's "cap on concurrent verification commands" proposed; the pause/resume governor is not built.
+Concurrent checks, the memory peaks #320 measured, are bounded separately and machine-wide: lanes run their tests, type-checks and lints through pact-coord's `run_check`, which waits for one of `--check-slots` OS-lock slots (default 2) shared by every pact process (#461, see coord.md) and for memory to hold every running check (#480). That is what #320's "cap on concurrent verification commands" proposed; the pause/resume governor is not built.
 
 ```mermaid
 flowchart TD
@@ -179,3 +179,25 @@ everything cargo runs, the same way `PACT_COORD_DIR` isolates the
 coordination databases (#416). It also lets CI and containers, whose
 memory readings are often misleading, set the floor without a
 `pact.toml`. `pact ui` keeps its own flag default.
+
+### `pact run` process lanes reserve the agent, not its checks (issue #480)
+
+The 1200 MiB process reserve paid for a test run in every lane. Since
+#461 at most `--check-slots` checks run at once on the machine, so a plan
+was sized for memory its lanes could not use together: with about 3 GB
+free `suggested_units` asked for 2 units, and the `parallel` bench task
+took 299 s against 204 s with 4 units (Claude Haiku 5.5, one run each,
+2026-12-21). Four lanes peaked at 862 MB for the whole process tree.
+
+`RUN_PROCESS_LANE_RESERVE_MB` is 450, the top of the measured 0.3-0.45 GB
+for a lean agent rather than the 180-190 MB seen in that one run. The
+memory the reserve gave up is accounted for where checks are bounded:
+`run_check` starts a check beside others only when memory holds them all
+(see coord.md). Lowering the reserve without that would have let two
+1.9 GB checks start above a 1500 MiB floor.
+
+Only `run` gets the lower figure. It briefs every lane to check through
+`run_check`; `spawn-many` and `fleet` pass the user's task through, so
+nothing but the tool's description keeps their lanes from running a test
+suite in the shell, and 1200 stands. A `run` lane that ignores its brief
+is the residual risk.
