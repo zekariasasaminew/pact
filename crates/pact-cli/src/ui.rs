@@ -760,6 +760,7 @@ pub fn run(args: UiArgs, repo_flag: Option<&Path>) -> Result<()> {
         min_free_mem_mb: args.min_free_mem_mb,
         stagger: std::time::Duration::from_millis(args.stagger_ms),
         per_lane_reserve_mb: args.per_lane_reserve_mb,
+        settled_lane_mb: 0,
     };
     let repos_file = repos_file();
     let saved: Vec<PathBuf> = repos_file

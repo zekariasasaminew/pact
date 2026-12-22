@@ -35,6 +35,11 @@ pub struct AdmissionPolicy {
     /// running lane reserves this much against the floor. `0` disables
     /// the reservation and restores the pre-#320 instantaneous check.
     pub per_lane_reserve_mb: u64,
+    /// The part of `per_lane_reserve_mb` a lane has claimed for good once
+    /// it is `SETTLE_AFTER` past its launch (issue #485). From then on it
+    /// is missing from the available figure and no longer reserved. `0`
+    /// reserves the full amount for a lane's whole life.
+    pub settled_lane_mb: u64,
 }
 
 impl Default for AdmissionPolicy {
@@ -53,6 +58,9 @@ impl AdmissionPolicy {
     /// 0.3-0.45 GB. `run` briefs its lanes to check only through
     /// `run_check`, which accounts for check memory itself.
     pub const RUN_PROCESS_LANE_RESERVE_MB: u64 = 450;
+    /// `settled_lane_mb` for those lanes: 18 Claude lanes each held about
+    /// 180 MB within 3 s of launch and until they ended (issue #485).
+    pub const RUN_PROCESS_LANE_SETTLED_MB: u64 = 180;
     /// Reserve for a lane that is a session inside a shared agent process
     /// (issue #332). The agent's own memory is shared across lanes, so
     /// what a lane still grows into is its test run or build. Measured in
@@ -80,6 +88,15 @@ impl AdmissionPolicy {
         }
     }
 
+    /// `settled_lane_mb` for the lanes of a `pact run`. Zero for ACP
+    /// lanes, whose reserve holds nothing for the shared agent process.
+    pub fn run_lane_settled_mb(runtime: crate::LaneRuntime) -> u64 {
+        match runtime {
+            crate::LaneRuntime::Process => Self::RUN_PROCESS_LANE_SETTLED_MB,
+            crate::LaneRuntime::Acp | crate::LaneRuntime::Auto => 0,
+        }
+    }
+
     /// The default policy with the reserve sized for `runtime`.
     pub fn for_runtime(runtime: crate::LaneRuntime) -> Self {
         Self {
@@ -87,6 +104,7 @@ impl AdmissionPolicy {
             min_free_mem_mb: 1500,
             stagger: Duration::from_millis(2000),
             per_lane_reserve_mb: Self::default_per_lane_reserve_mb(runtime),
+            settled_lane_mb: 0,
         }
     }
 }
@@ -110,20 +128,30 @@ pub enum AdmissionDecision {
 /// available before the floor is checked, so N lanes cannot all be
 /// admitted against the same not-yet-consumed headroom (issue #320).
 pub fn decide(running: usize, policy: &AdmissionPolicy, available_mb: u64) -> AdmissionDecision {
+    decide_with_reserved(running, (running as u64).saturating_mul(policy.per_lane_reserve_mb), policy, available_mb)
+}
+
+fn decide_with_reserved(running: usize, reserved_mb: u64, policy: &AdmissionPolicy, available_mb: u64) -> AdmissionDecision {
     if running >= policy.max_concurrent.max(1) {
         AdmissionDecision::WaitForSlot
-    } else if policy.min_free_mem_mb > 0 && projected_free_mb(running, policy, available_mb) < policy.min_free_mem_mb {
+    } else if policy.min_free_mem_mb > 0 && available_mb.saturating_sub(reserved_mb) < policy.min_free_mem_mb {
         AdmissionDecision::WaitForMemory
     } else {
         AdmissionDecision::Admit
     }
 }
 
-/// Available memory minus what the already-running lanes are reserved to
-/// grow into. Saturates at zero.
-pub fn projected_free_mb(running: usize, policy: &AdmissionPolicy, available_mb: u64) -> u64 {
-    let reserved = (running as u64).saturating_mul(policy.per_lane_reserve_mb);
-    available_mb.saturating_sub(reserved)
+/// What the running lanes still hold in reserve at `now`, given when each
+/// was launched: the full reserve up to `SETTLE_AFTER`, then the reserve
+/// less `settled_lane_mb`.
+fn reserved_mb(launches: &[Instant], policy: &AdmissionPolicy, now: Instant) -> u64 {
+    launches
+        .iter()
+        .map(|launched| {
+            let settled = now.saturating_duration_since(*launched) >= SETTLE_AFTER;
+            policy.per_lane_reserve_mb.saturating_sub(if settled { policy.settled_lane_mb } else { 0 })
+        })
+        .sum()
 }
 
 /// How many lanes `available_mb` holds at once under `policy`: the lanes
@@ -162,7 +190,8 @@ pub fn suggested_units(policy: &AdmissionPolicy, available_mb: u64, cores: usize
 }
 
 struct State {
-    running: usize,
+    /// When each running lane was launched.
+    launches: Vec<Instant>,
     /// When the most recent admission became effective -- the next one
     /// may not happen before this plus the stagger. A reservation, not
     /// an observation: set when a slot is claimed, so two waiters that
@@ -177,6 +206,9 @@ pub struct Admission {
     changed: Condvar,
 }
 
+/// How long after its launch a lane counts as settled. Measured lanes held
+/// `RUN_PROCESS_LANE_SETTLED_MB` within 3 s (issue #485).
+const SETTLE_AFTER: Duration = Duration::from_secs(10);
 /// How often a waiter re-checks memory (a slot release wakes it sooner).
 const RECHECK_INTERVAL: Duration = Duration::from_secs(5);
 /// How often a waiter repeats its "still queued" message.
@@ -186,7 +218,7 @@ impl Admission {
     pub fn new(policy: AdmissionPolicy) -> Self {
         Self {
             policy,
-            state: Mutex::new(State { running: 0, next_allowed: Instant::now() }),
+            state: Mutex::new(State { launches: Vec::new(), next_allowed: Instant::now() }),
             changed: Condvar::new(),
         }
     }
@@ -213,32 +245,33 @@ impl Admission {
                 return None;
             }
             let available_mb = available_memory_mb();
-            match decide(state.running, &self.policy, available_mb) {
+            let running = state.launches.len();
+            let reserved = reserved_mb(&state.launches, &self.policy, Instant::now());
+            match decide_with_reserved(running, reserved, &self.policy, available_mb) {
                 AdmissionDecision::Admit => {
-                    state.running += 1;
                     let now = Instant::now();
                     let due = state.next_allowed.max(now);
                     state.next_allowed = due + self.policy.stagger;
+                    state.launches.push(due);
                     drop(state);
                     if due > now {
                         std::thread::sleep(due - now);
                     }
-                    return Some(AdmissionGuard { admission: self });
+                    return Some(AdmissionGuard { admission: self, launched: due });
                 }
                 decision => {
                     let message = match decision {
                         AdmissionDecision::WaitForSlot => format!(
                             "queued: {} of {} agent slots in use, waiting for one to finish",
-                            state.running, self.policy.max_concurrent
+                            running, self.policy.max_concurrent
                         ),
                         _ => {
-                            let reserved = (state.running as u64).saturating_mul(self.policy.per_lane_reserve_mb);
                             if reserved > 0 {
                                 format!(
                                     "queued: {available_mb} MB of memory available, minus {reserved} MB reserved for {} running agent(s) to grow into, \
                                      leaves {} MB; need {} MB before launching another agent",
-                                    state.running,
-                                    projected_free_mb(state.running, &self.policy, available_mb),
+                                    running,
+                                    available_mb.saturating_sub(reserved),
                                     self.policy.min_free_mem_mb
                                 )
                             } else {
@@ -269,9 +302,11 @@ impl Admission {
         self.changed.notify_all();
     }
 
-    fn release(&self) {
+    fn release(&self, launched: Instant) {
         let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.running = state.running.saturating_sub(1);
+        if let Some(index) = state.launches.iter().position(|at| *at == launched) {
+            state.launches.swap_remove(index);
+        }
         drop(state);
         self.changed.notify_all();
     }
@@ -280,11 +315,12 @@ impl Admission {
 /// A held admission slot; dropping it lets the next queued task launch.
 pub struct AdmissionGuard<'a> {
     admission: &'a Admission,
+    launched: Instant,
 }
 
 impl Drop for AdmissionGuard<'_> {
     fn drop(&mut self) {
-        self.admission.release();
+        self.admission.release(self.launched);
     }
 }
 
@@ -302,11 +338,11 @@ mod tests {
     use std::sync::Arc;
 
     fn policy(max: usize, floor: u64) -> AdmissionPolicy {
-        AdmissionPolicy { max_concurrent: max, min_free_mem_mb: floor, stagger: Duration::ZERO, per_lane_reserve_mb: 0 }
+        AdmissionPolicy { max_concurrent: max, min_free_mem_mb: floor, stagger: Duration::ZERO, per_lane_reserve_mb: 0, settled_lane_mb: 0 }
     }
 
     fn policy_with_reserve(max: usize, floor: u64, reserve: u64) -> AdmissionPolicy {
-        AdmissionPolicy { max_concurrent: max, min_free_mem_mb: floor, stagger: Duration::ZERO, per_lane_reserve_mb: reserve }
+        AdmissionPolicy { max_concurrent: max, min_free_mem_mb: floor, stagger: Duration::ZERO, per_lane_reserve_mb: reserve, settled_lane_mb: 0 }
     }
 
     /// Issue #332: the reserve is about what a lane still grows into. A
@@ -346,6 +382,28 @@ mod tests {
         assert_eq!(decide(7, &p, available), AdmissionDecision::WaitForMemory);
     }
 
+    /// Issue #485, the measured case: three lanes were running, 2555 MB
+    /// was available, and the fourth waited about 95 s for one to end.
+    #[test]
+    fn a_settled_lane_is_reserved_only_what_it_has_not_claimed() {
+        let p = AdmissionPolicy {
+            settled_lane_mb: AdmissionPolicy::RUN_PROCESS_LANE_SETTLED_MB,
+            ..policy_with_reserve(4, 1500, AdmissionPolicy::RUN_PROCESS_LANE_RESERVE_MB)
+        };
+        let launched = Instant::now();
+        let launches = [launched; 3];
+        let decide_at = |now| decide_with_reserved(launches.len(), reserved_mb(&launches, &p, now), &p, 2555);
+
+        assert_eq!(reserved_mb(&launches, &p, launched), 1350);
+        assert_eq!(decide_at(launched), AdmissionDecision::WaitForMemory, "lanes that start together keep the full reserve");
+        assert_eq!(reserved_mb(&launches, &p, launched + SETTLE_AFTER), 810);
+        assert_eq!(decide_at(launched + SETTLE_AFTER), AdmissionDecision::Admit);
+        let unsettled = AdmissionPolicy { settled_lane_mb: 0, ..p };
+        assert_eq!(reserved_mb(&launches, &unsettled, launched + SETTLE_AFTER), 1350);
+        let small = AdmissionPolicy { per_lane_reserve_mb: 100, ..p };
+        assert_eq!(reserved_mb(&launches, &small, launched + SETTLE_AFTER), 0);
+    }
+
     #[test]
     fn decide_with_zero_reserve_is_the_pre_320_instantaneous_check() {
         let p = policy_with_reserve(8, 500, 0);
@@ -362,11 +420,8 @@ mod tests {
     }
 
     #[test]
-    fn projected_free_mb_saturates_at_zero() {
-        let p = policy_with_reserve(8, 500, 1200);
-        assert_eq!(projected_free_mb(10, &p, 5000), 0);
-        assert_eq!(projected_free_mb(0, &p, 5000), 5000);
-        assert_eq!(projected_free_mb(2, &p, 5000), 2600);
+    fn a_reserve_larger_than_the_available_memory_waits() {
+        assert_eq!(decide(10, &policy_with_reserve(20, 500, 1200), 5000), AdmissionDecision::WaitForMemory);
     }
 
     /// Issue #356: the count `lanes_that_fit` returns is exactly the
@@ -468,6 +523,7 @@ mod tests {
             min_free_mem_mb: 0,
             stagger: Duration::from_millis(120),
             per_lane_reserve_mb: 0,
+            settled_lane_mb: 0,
         });
         let start = Instant::now();
         let _a = admission.acquire(|_| {});
@@ -506,7 +562,7 @@ mod tests {
             admission.recheck();
             assert!(waiter.join().unwrap(), "a cancelled waiter must not be admitted");
         });
-        assert_eq!(admission.state.lock().unwrap().running, 1, "only the held slot is counted");
+        assert_eq!(admission.state.lock().unwrap().launches.len(), 1, "only the held slot is counted");
         drop(held);
         assert!(admission.acquire_unless(|_| {}, || false).is_some());
     }

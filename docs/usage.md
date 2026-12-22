@@ -386,7 +386,8 @@ free). Its default follows `--runtime` (issue #332): 1200 MB for
 and which only grow into their own test runs (measured: 8 ACP lanes
 peaked at 3.9 GB together with 3.3 GB still free). `pact run` defaults
 `process` lanes to 450 MB, the agent alone, because it sends their checks
-through `run_check`, which accounts for check memory (below). A task that
+through `run_check`, which accounts for check memory (below), and 10 s
+after a lane's launch takes the 180 MB it already holds off its reserve. A task that
 can't launch yet says `queued: ...` in the stream every 15 s and waits;
 on a machine short of memory that can mean zero agents running until
 something frees up, which is the point (measured per-process peaks on a
