@@ -81,6 +81,11 @@ pub struct PlanUnit {
     /// in a later wave, after they are committed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub depends_on: Vec<String>,
+    /// The exact interface other units use from this unit's new files
+    /// (issue #482), rendered into every brief so those units can start
+    /// before the files exist.
+    #[serde(default, deserialize_with = "string_or_list", skip_serializing_if = "Vec::is_empty")]
+    pub provides: Vec<String>,
 }
 
 /// Mechanical plan checks, pure so they are unit-testable. Empty means
@@ -347,7 +352,8 @@ const PLAN_SCHEMA: &str = r#"{
       "files": ["repo/relative/path/this/unit/creates-or-edits.ts"],
       "brief": "two or three sentences: the existing file to imitate, the one or two non-obvious things you found, the acceptance criteria",
       "verify": "optional cheap shell command scoped to this unit's own files (its test files alone); never the whole suite, type-check or lint",
-      "depends_on": ["optional: names of the units whose new files this unit must read; leave it out for an independent unit"]
+      "provides": ["optional: one entry per module, exact signature or schema other units use from this unit's new files, e.g. stock.py: reserve(conn, sku: str, qty: int) -> None, raises InsufficientStock"],
+      "depends_on": ["optional, rare: names of the units whose finished output this unit needs and no `provides` can describe"]
     }
   ]
 }"#;
@@ -383,10 +389,15 @@ pub fn planner_prompt(task: &str, max_units: usize, anchors: &[String]) -> Strin
          files fewer companions, and split a unit rather than let it hold more than two or three heavy ones.\n\
          - Each unit lists every file it will create or edit under `files`, repo-relative. No file may appear \
          in two units. Files a unit only reads are not listed.\n\
-         - Prefer independent units. Use `depends_on` only when a unit must read files another unit creates \
-         (it imports a new module, or tests code another unit writes). A unit with `depends_on` runs in a later \
-         wave, after the units it names are done, and waves run one after another, so every dependency costs \
-         wall-clock time.\n\
+         - Prefer independent units. When a unit imports or tests a new module another unit writes, do not make \
+         it wait: state the interface under the writing unit's `provides`, and both start at once. Every worker \
+         sees every unit's `provides` and codes against it before the files exist, so give what the TASK leaves \
+         open: exact names, parameters, return shapes, exceptions, shared tables and columns, who commits a \
+         transaction. Where the TASK already fixes an interface, do not repeat it; add only the helpers and \
+         schema it leaves out.\n\
+         - Use `depends_on` only when a unit needs another's finished output and no `provides` can describe it \
+         (generated code, a measured result). Such a unit runs in a later wave, waves run one after another, and \
+         every dependency costs wall-clock time.\n\
          - Shared files that several units would need to edit (barrels, setup, config, lockfiles) go to exactly \
          one unit, or the task is restructured so nobody edits them.\n\
          - Every worker receives the complete TASK text above verbatim, together with its own `files` list, \
@@ -485,6 +496,39 @@ fn dependency_section(plan: &Plan, unit: &PlanUnit) -> String {
     section
 }
 
+/// The brief section carrying every unit's `provides` (issue #482); empty
+/// when no unit states one.
+fn contracts_section(plan: &Plan, unit: &PlanUnit) -> String {
+    let mut own = String::new();
+    let mut others = String::new();
+    for provider in &plan.units {
+        let entries: Vec<&str> = provider.provides.iter().map(|entry| entry.trim()).filter(|entry| !entry.is_empty()).collect();
+        if entries.is_empty() {
+            continue;
+        }
+        let list = entries.iter().map(|entry| format!("- {}\n", entry.replace('\n', "\n  "))).collect::<String>();
+        if provider.name.trim() == unit.name.trim() {
+            own = format!("\nYou provide this. Other workers are writing code against it now, so implement it exactly:\n{list}");
+        } else {
+            others.push_str(&format!("\nUnit `{}` provides:\n{list}", provider.name.trim()));
+        }
+    }
+    if own.is_empty() && others.is_empty() {
+        return String::new();
+    }
+    let mut section = format!("\n## Contracts between units\n{own}{others}");
+    section.push_str("\nWrite your source files first and your tests after them, because other units import your files.");
+    if !others.is_empty() {
+        section.push_str(
+            " Code against the contracts of the other units without waiting for their files. If a file you import is still missing \
+             when you run your tests, wait for it in your shell for at most two minutes. If it has not appeared by then, finish and \
+             say so: pact checks the combined result. Never create or stub a file another unit owns.",
+        );
+    }
+    section.push('\n');
+    section
+}
+
 /// One unit's self-contained worker brief. The shared-tree preamble
 /// (claim your files, touch nothing else) is added by `spawn_many`.
 pub fn render_brief(plan: &Plan, unit: &PlanUnit) -> String {
@@ -498,6 +542,7 @@ pub fn render_brief(plan: &Plan, unit: &PlanUnit) -> String {
         brief.push_str(&format!("- `{file}`\n"));
     }
     brief.push_str(&dependency_section(plan, unit));
+    brief.push_str(&contracts_section(plan, unit));
     brief.push_str(&format!(
         "\n## What to produce\n\nDo the task above for the files you own, and only those. The planner adds, for your unit:\n\n{}\n",
         unit.brief.trim()
@@ -1562,7 +1607,7 @@ mod tests {
     use super::*;
 
     fn unit(name: &str, files: &[&str]) -> PlanUnit {
-        PlanUnit { name: name.into(), files: files.iter().map(|f| f.to_string()).collect(), brief: format!("do {name}"), verify: None, depends_on: vec![] }
+        PlanUnit { name: name.into(), files: files.iter().map(|f| f.to_string()).collect(), brief: format!("do {name}"), verify: None, depends_on: vec![], provides: vec![] }
     }
 
     fn plan(units: Vec<PlanUnit>) -> Plan {
@@ -1661,7 +1706,7 @@ mod tests {
         let p = plan(vec![
             unit("a", &["src/shared.ts", "src/a.ts"]),
             unit("A", &["src/shared.ts", "../outside.ts", "C:/abs.ts"]),
-            PlanUnit { name: "---".into(), files: vec![], brief: "  ".into(), verify: None, depends_on: vec![] },
+            PlanUnit { name: "---".into(), files: vec![], brief: "  ".into(), verify: None, depends_on: vec![], provides: vec![] },
         ]);
         let problems = validate_plan(&p, 8);
         let joined = problems.join("\n");
@@ -1748,6 +1793,24 @@ mod tests {
     }
 
     #[test]
+    fn contracts_reach_every_brief_and_mark_the_one_the_unit_must_provide() {
+        let mut p = plan(vec![unit("core", &["stock.py"]), unit("orders", &["orders.py"])]);
+        assert!(!render_brief(&p, &p.units[0]).contains("Contracts between units"));
+        p.units[0].provides = vec!["stock.py: reserve(conn, sku, qty)".into(), " ".into()];
+        let owner = render_brief(&p, &p.units[0]);
+        assert!(owner.contains("implement it exactly:\n- stock.py: reserve(conn, sku, qty)\n"), "{owner}");
+        assert!(!owner.contains("still missing"), "nothing to wait for:\n{owner}");
+        let user = render_brief(&p, &p.units[1]);
+        assert!(user.contains("Unit `core` provides:\n- stock.py: reserve(conn, sku, qty)\n"), "{user}");
+        assert!(user.contains("Never create or stub a file another unit owns"), "{user}");
+        assert_eq!(wave_groups(&p), [vec![0, 1]], "a contract alone adds no wave");
+
+        let one_string = parse_plan(r#"{"units": [{"name": "a", "files": ["a"], "brief": "x", "provides": "a.py: f()"}]}"#, "t").unwrap();
+        assert_eq!(one_string.units[0].provides, ["a.py: f()"]);
+        assert!(!serde_json::to_string(&p.units[1]).unwrap().contains("provides"));
+    }
+
+    #[test]
     fn plan_json_is_taken_from_the_last_fenced_block_or_the_outermost_braces() {
         let reply = "Here is a draft:\n```json\n{\"units\": []}\n```\nActually, final:\n```json\n{\"units\": [{\"name\": \"a\", \"files\": [\"a\"], \"brief\": \"x\"}]}\n```\nDone.";
         let plan = parse_plan(reply, "t").unwrap();
@@ -1761,7 +1824,7 @@ mod tests {
 
     #[test]
     fn briefs_carry_files_brief_shared_context_and_the_rules_workers_kept_breaking() {
-        let p = plan(vec![PlanUnit { name: "parser".into(), files: vec!["lib/parse.test.ts".into()], brief: "Cover parse()".into(), verify: Some("npx vitest run lib".into()), depends_on: vec![] }]);
+        let p = plan(vec![PlanUnit { name: "parser".into(), files: vec!["lib/parse.test.ts".into()], brief: "Cover parse()".into(), verify: Some("npx vitest run lib".into()), depends_on: vec![], provides: vec![] }]);
         let brief = render_brief(&p, &p.units[0]);
         for expected in ["# Unit `parser`", "> big task", "- `lib/parse.test.ts`", "Do the task above for the files you own", "Cover parse()", "use vitest", "Do not install packages", "Do not commit", "`npx vitest run lib`", "reply DONE"] {
             assert!(brief.contains(expected), "missing {expected:?} in:\n{brief}");
@@ -1775,7 +1838,7 @@ mod tests {
     /// own check still goes through run_check.
     #[test]
     fn briefs_send_every_worker_check_through_run_check_and_name_the_project_checks_pact_runs() {
-        let mut p = plan(vec![PlanUnit { name: "u".into(), files: vec!["a.ts".into()], brief: "x".into(), verify: Some("npx vitest run a".into()), depends_on: vec![] }, unit("v", &["b.ts"])]);
+        let mut p = plan(vec![PlanUnit { name: "u".into(), files: vec!["a.ts".into()], brief: "x".into(), verify: Some("npx vitest run a".into()), depends_on: vec![], provides: vec![] }, unit("v", &["b.ts"])]);
         p.verify = vec!["npm test".into(), "npm run typecheck".into(), " ".into()];
         let with_check = render_brief(&p, &p.units[0]);
         for expected in [

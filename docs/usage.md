@@ -84,7 +84,11 @@ test-writing task finished in 12.5 min against 15.8 for Copilot's own
 in-process sub-agents, 21% cheaper, with higher coverage, 26% less peak
 and 49% less mean memory, and nobody wrote a brief.
 
-A unit in the plan JSON may name the units whose files it must read,
+A unit in the plan JSON may state the interface other units use from its
+new files, `"provides": ["stock.py: reserve(conn, sku, qty) -> None"]`
+(issue #482). Every brief carries these contracts, so a unit that only
+imports another's module runs beside it instead of after it. A unit that
+needs another's finished output instead names that unit,
 `"depends_on": ["calc-core"]` (issue #462). Such a unit runs in a later
 wave: one more than the latest wave among the units it names. Each
 wave's lanes run in parallel, pact checks ownership and commits after
@@ -96,7 +100,7 @@ never launched, listed in the report, and the run exits 1; units that
 do not depend on it still run. Unknown names, a unit depending on itself
 and cycles are plan violations. The plan listing shows each unit's wave
 when there is more than one. Waves run one after another, so the
-planner is asked to prefer independent units.
+planner is asked to prefer independent units and contracts.
 
 ### Independent tasks across repositories: `pact fleet`
 
