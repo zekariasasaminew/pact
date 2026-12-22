@@ -10,7 +10,7 @@ Steps, in order:
 2. **Plan.** `plan_task` runs the planner in the repo root with no workspace through `converse`: one ACP session in a throwaway process when the agent has ACP, else fresh headless processes. `planner_prompt` carries the rules, the JSON shape, up to six tracked test files to imitate (`discover_test_anchors`) and a unit count. Workers get the task verbatim, so the prompt tells the planner to restate nothing and keep briefs to two or three sentences (#347, #352). A planner that modifies the repo is refused. Every update goes to `logs/planner-<stamp>.jsonl` with a `t` timestamp (#348, #358).
 3. **Validate.** `validate_plan` (pure) rejects shared files, duplicate or unsafe names (`[A-Za-z0-9][A-Za-z0-9._-]*`, at most 48 characters, unique by slug, #414), absolute or `..` paths, empty briefs, too many units, and `depends_on` naming an unknown unit, the unit itself or a cycle (#462). Violations go back to the same conversation, up to `--plan-retries` (default 2, #413). Under the process runtime the retry resends the whole prompt.
 4. **Size and prepare.** Unit count and `--max-concurrent` default from `suggested_units` and the unit count (see admission, #356). While the planner works, the shared tree, its dependency prep and the baselines are prepared on a second thread (#353). `prepare` commands run once per tree (#301).
-5. **Execute, in waves.** `render_brief` gives every unit its files, the planner's words and `shared_context`, the units it depends on with their files (already committed, read-only), and rules. Workers run every check only through the `run_check` tool of `pact-coord`, which queues it behind a machine-wide slot limit, and before finishing type-check and lint their own files and run their own tests (and the unit's `verify`) through it; when the plan has project-wide checks the brief also says pact runs them once on the combined result (#461, replacing #361's "do not run them"). The batch is a shared tree under the default runtime (#315, #337). `wave_groups` puts a unit with no `depends_on` in wave 1 and any other one wave after its latest dependency (#462); each wave is one `spawn_many_in` call into the batch. A unit depending, directly or not, on a failed lane is skipped, reported, and fails the run. A plan without `depends_on` is one wave, as before.
+5. **Execute, in waves.** `render_brief` gives every unit its files, the planner's words and `shared_context`, the units it depends on with their files (already committed, read-only), every unit's `provides` contract (#482), and rules. Workers run every check only through the `run_check` tool of `pact-coord`, which queues it behind a machine-wide slot limit, and before finishing type-check and lint their own files and run their own tests (and the unit's `verify`) through it; when the plan has project-wide checks the brief also says pact runs them once on the combined result (#461, replacing #361's "do not run them"). The batch is a shared tree under the default runtime (#315, #337). `wave_groups` puts a unit with no `depends_on` in wave 1 and any other one wave after its latest dependency (#462); each wave is one `spawn_many_in` call into the batch. A unit depending, directly or not, on a failed lane is skipped, reported, and fails the run. A plan without `depends_on` is one wave, as before.
 6. **Ownership check and commit, per wave.** After a wave's units finish and before its commit, `changed_since` the wave's starting commit is compared with the plan (#409): unowned files from the tree, cross-unit writes from ACP `locations` in the lane log, and for process lanes from hashes of each unit's files. Violations fail the run (exit 1), nothing is reverted, and later waves still run. Each wave is committed, so the next starts from its work.
 7. **Verify.** `verify` is a list (`--verify` is repeatable and replaces the plan's list, #360). Each command has a baseline on the untouched tree and a verdict after: pass/pass `Passed`, fail/pass `Fixed`, pass/fail `Regressed`, fail/fail `Inconclusive` (exit 3), fail with no baseline `Failed`. `worst_verdict` sets the exit code. Each command runs under `--verify-timeout` (default 20 min) with `CI=true`, stdin closed, output to `meta/verify/<run>/`, and its process tree is killed at the deadline (#410). A timed-out baseline counts as no baseline.
 8. **Repair.** `Regressed` or `Failed` starts repair rounds, `--repair-attempts` (default 1, 0 disables). `failing_files` finds the files each check names (#373), `route_repairs` sends each to the unit that owns it, and the round's lanes run in parallel, each editing only its own files (#372). One extra lane takes unowned failures and timeouts, and may edit touched files no unit holds. Untouched files are never editable. Each round commits once and reruns every check. `Inconclusive` never triggers repair.
@@ -646,3 +646,44 @@ and the Copilot-style `pact-coord-run_check` example, as the shared-tree
 preamble does for `claim_files`; every adapter uses that server name.
 With no project checks but a unit `verify`, the brief asks for that
 check through `run_check`.
+
+### Interface contracts instead of waves (issue #482)
+
+`depends_on` was the only way to say that one unit imports another's new
+module, and waves run in series. On the coupled benchmark task (#308) the
+planner chained three units, although the later ones needed only names,
+signatures and schema. A unit may now state `provides`, one entry per
+module. `render_brief` puts every unit's entries into every brief: the
+owner is told to implement its own exactly, the others to code against
+them without waiting. All of them write source files before tests, so
+imports resolve early in the shared tree. A worker that needs another unit's
+files for its tests calls pact-coord's `wait_for_files`, which returns
+when they exist or after two minutes; if one is still missing the worker
+finishes and says so. The combined verification and its repair lanes
+catch a contract that was not kept, and an unbounded wait could hang two
+lanes on each other. The brief first asked for the wait in the worker's
+own shell. On the coupled benchmark Claude Code refused a polling loop on
+Windows, and the lane slept 120 s for files that were already there.
+
+`provides` does not affect `plan_waves`, and pact does not parse the
+entries: they are the planner's words in whatever language the repository
+uses. `depends_on` stays for output no signature can describe. The
+planner is asked for only what the task leaves open, because every worker
+already has the task text and waits for the planner to finish writing.
+
+The first four runs with `wait_for_files` (#308, tag `i482b`) showed three
+ways a contract goes wrong, each fixed here:
+
+- One worker took the contracts for the requirements, never opened the
+  specification the task named, and missed a validation rule. The section
+  now says a contract is an interface and that the document comes first.
+- The planner prompt asked who commits a transaction, and a planner
+  answered that the caller does, so a public function lost its work when
+  used alone. It now asks that public functions finish their own work and
+  that shared steps go in separate helpers.
+- The memory gate held back the unit every other unit imports, for 156 s,
+  while the lanes that held the slots waited for its files. Lanes of a
+  shared tree now launch in plan order (`Admission::in_order`), and the
+  planner lists the most-imported unit first. `spawn-many` with isolated
+  worktrees keeps first come, first served, because one lane's slow setup
+  would otherwise hold up lanes that are ready.

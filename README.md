@@ -178,10 +178,10 @@ pact teardown <id>
   and skips (not aborts) a conflicting workspace for `pact resolve`.
 - `--dry-run` previews any spawn without creating or launching anything.
 
-Every agent gets nine coordination tools from pact's MCP server
+Every agent gets ten coordination tools from pact's MCP server
 (`claim_files`, `release_files`, `list_claims`, `send_message`,
 `check_messages`, `request_handoff`, `check_handoffs`, `respond_handoff`,
-`run_check`). Leases are advisory: they make overlapping work visible,
+`run_check`, `wait_for_files`). Leases are advisory: they make overlapping work visible,
 they do not lock files. `run_check` runs a test, type-check or lint only
 while one of a few machine-wide check slots is free (`--check-slots`,
 default 2), so parallel lanes do not all run their checks at once.

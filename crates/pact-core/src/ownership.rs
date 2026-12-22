@@ -188,7 +188,7 @@ mod tests {
         Plan {
             task: "t".into(),
             shared_context: String::new(),
-            units: units.iter().map(|(name, files)| PlanUnit { name: name.to_string(), files: files.iter().map(|f| f.to_string()).collect(), brief: "b".into(), verify: None, depends_on: vec![] }).collect(),
+            units: units.iter().map(|(name, files)| PlanUnit { name: name.to_string(), files: files.iter().map(|f| f.to_string()).collect(), brief: "b".into(), verify: None, depends_on: vec![], provides: vec![] }).collect(),
             verify: vec![],
         }
     }
