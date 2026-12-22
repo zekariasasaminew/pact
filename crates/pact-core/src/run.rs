@@ -577,13 +577,14 @@ pub fn render_brief(plan: &Plan, unit: &PlanUnit) -> String {
     } else {
         brief.push_str(&format!(
             "- Run every check (tests, type-check, lint) {RUN_CHECK}, so they do not all run at once. Before finishing, \
-             type-check and lint the files you own and run your own tests through it"
+             run your own tests through it"
         ));
         if let Some(verify) = unit_check {
             brief.push_str(&format!(", including your unit's check: `{verify}`"));
         }
         brief.push_str(&format!(
-            ". pact also runs {} once on the combined result after every unit finishes.\n",
+            ", and type-check and lint the files you own if the repository configures a tool for it. Where it configures none, \
+             skip that: do not try or search for other tools. pact also runs {} once on the combined result after every unit finishes.\n",
             project_checks.iter().map(|c| format!("`{c}`")).collect::<Vec<_>>().join(", ")
         ));
     }
@@ -1852,14 +1853,15 @@ mod tests {
         for expected in [
             "Run every check (tests, type-check, lint) only through the `run_check` tool of the `pact-coord` MCP server",
             "never directly in your shell",
-            "type-check and lint the files you own and run your own tests through it, including your unit's check: `npx vitest run a`.",
+            "run your own tests through it, including your unit's check: `npx vitest run a`, and type-check and lint the files you own if the repository configures a tool for it.",
+            "do not try or search for other tools",
             "pact also runs `npm test`, `npm run typecheck` once on the combined result",
         ] {
             assert!(with_check.contains(expected), "missing {expected:?} in:\n{with_check}");
         }
         assert!(!with_check.contains("Do not run them yourself"), "{with_check}");
         let without_check = render_brief(&p, &p.units[1]);
-        assert!(without_check.contains("run your own tests through it. pact also runs"), "{without_check}");
+        assert!(without_check.contains("run your own tests through it, and type-check"), "{without_check}");
 
         p.verify = Vec::new();
         let no_project_checks = render_brief(&p, &p.units[0]);
