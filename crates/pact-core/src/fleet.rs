@@ -323,7 +323,7 @@ fn run_task(
         ..*options
     };
     let result = if existing_workspace {
-        orchestrator.rerun_with_supervisor(supervisor, task.agent, &task.name, &task.prompt, &lane_options, Some(admission), |event| {
+        orchestrator.rerun_with_supervisor(supervisor, task.agent, &task.name, &task.prompt, &lane_options, Some(admission.place(None)), |event| {
             on_event(index, event)
         })
     } else {
@@ -333,7 +333,7 @@ fn run_task(
             &task.prompt,
             Some(&task.name),
             &lane_options,
-            Some(admission),
+            Some(admission.place(None)),
             None,
             None,
             |event| on_event(index, event),

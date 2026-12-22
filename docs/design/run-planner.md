@@ -670,3 +670,20 @@ entries: they are the planner's words in whatever language the repository
 uses. `depends_on` stays for output no signature can describe. The
 planner is asked for only what the task leaves open, because every worker
 already has the task text and waits for the planner to finish writing.
+
+The first four runs with `wait_for_files` (#308, tag `i482b`) showed three
+ways a contract goes wrong, each fixed here:
+
+- One worker took the contracts for the requirements, never opened the
+  specification the task named, and missed a validation rule. The section
+  now says a contract is an interface and that the document comes first.
+- The planner prompt asked who commits a transaction, and a planner
+  answered that the caller does, so a public function lost its work when
+  used alone. It now asks that public functions finish their own work and
+  that shared steps go in separate helpers.
+- The memory gate held back the unit every other unit imports, for 156 s,
+  while the lanes that held the slots waited for its files. Lanes of a
+  shared tree now launch in plan order (`Admission::in_order`), and the
+  planner lists the most-imported unit first. `spawn-many` with isolated
+  worktrees keeps first come, first served, because one lane's slow setup
+  would otherwise hold up lanes that are ready.

@@ -392,9 +392,12 @@ pub fn planner_prompt(task: &str, max_units: usize, anchors: &[String]) -> Strin
          - Prefer independent units. When a unit imports or tests a new module another unit writes, do not make \
          it wait: state the interface under the writing unit's `provides`, and both start at once. Every worker \
          sees every unit's `provides` and codes against it before the files exist, so give what the TASK leaves \
-         open: exact names, parameters, return shapes, exceptions, shared tables and columns, who commits a \
-         transaction. Where the TASK already fixes an interface, do not repeat it; add only the helpers and \
+         open: exact names, parameters, return shapes, exceptions, shared tables and columns. Every public \
+         function the TASK names must do its whole job when called alone, so never write that its caller has to \
+         commit or save for it; for steps several units share inside one transaction, add separate helpers. Where the TASK already fixes an interface, do not repeat it; add only the helpers and \
          schema it leaves out.\n\
+         - List the unit that the most other units import first: lanes launch in the order of `units`, and the \
+         last ones may queue for memory.\n\
          - Use `depends_on` only when a unit needs another's finished output and no `provides` can describe it \
          (generated code, a measured result). Such a unit runs in a later wave, waves run one after another, and \
          every dependency costs wall-clock time.\n\
@@ -517,6 +520,10 @@ fn contracts_section(plan: &Plan, unit: &PlanUnit) -> String {
         return String::new();
     }
     let mut section = format!("\n## Contracts between units\n{own}{others}");
+    section.push_str(
+        "\nA contract is an interface, not the requirements. If the task names a document (a specification, an issue), read it in \
+         full before you write code: it holds rules no contract repeats.\n",
+    );
     section.push_str("\nWrite your source files first and your tests after them, because other units import your files.");
     if !others.is_empty() {
         section.push_str(

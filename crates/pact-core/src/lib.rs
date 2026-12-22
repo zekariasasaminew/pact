@@ -12,7 +12,7 @@ pub mod run;
 pub mod verify_output;
 pub use land::{DiscardOutcome, EntryState, WorkspaceEntry};
 pub use acp_runtime::{effective_runtime, LaneRuntime};
-pub use admission::{available_memory_mb, decide, lanes_that_fit, suggested_units, Admission, AdmissionDecision, AdmissionPolicy, MAX_AUTO_UNITS, MIN_AUTO_UNITS};
+pub use admission::{available_memory_mb, decide, lanes_that_fit, suggested_units, Admission, AdmissionDecision, AdmissionPolicy, Place, MAX_AUTO_UNITS, MIN_AUTO_UNITS};
 
 use acp_runtime::AcpBatch;
 use pact_agents::{AgentEvent, AgentKind, CoordConfig, LaunchRequest, RunOutcome, Supervisor};
@@ -864,7 +864,10 @@ impl Orchestrator {
         on_event: impl Fn(usize, &AgentKind, &AgentEvent) + Sync,
     ) -> Vec<SpawnManyOutcome> {
         let supervisor = Supervisor::new();
-        let admission = Admission::new(options.admission);
+        // Lanes of a shared tree have no setup of their own to wait on, so
+        // they launch in task order; isolated ones go as they are ready.
+        let ordered = shared_batch.is_some();
+        let admission = Admission::in_order(options.admission, if ordered { tasks.len() } else { 0 });
 
         // ACP runtime (issue #331): the shared agent process(es) and the
         // coordination server come up once, before any lane, and a failure
@@ -930,7 +933,7 @@ impl Orchestrator {
                 .enumerate()
                 .map(|(index, spec)| {
                     let supervisor = &supervisor;
-                    let admission = &admission;
+                    let place = admission.place(ordered.then_some(index));
                     let on_event = &on_event;
                     let shared_batch = shared_batch.as_ref();
                     let acp = acp.as_ref();
@@ -942,7 +945,7 @@ impl Orchestrator {
                             &spec.task,
                             spec.name.as_deref(),
                             &lane_options,
-                            Some(admission),
+                            Some(place),
                             shared_batch,
                             acp,
                             |event| on_event(index, &spec.agent, event),
@@ -1177,7 +1180,7 @@ impl Orchestrator {
         task: &str,
         name: Option<&str>,
         options: &SpawnOptions<'_>,
-        admission: Option<&Admission>,
+        place: Option<Place<'_>>,
         shared_batch: Option<&Workspace>,
         acp: Option<&AcpBatch>,
         mut on_event: impl FnMut(&AgentEvent),
@@ -1224,13 +1227,13 @@ impl Orchestrator {
                 workspace,
                 task,
                 coord_name,
-                admission,
+                place,
                 options,
                 &mut on_event,
             );
         }
 
-        self.run_process_lane(supervisor, agent, workspace, task, options, admission, on_event)
+        self.run_process_lane(supervisor, agent, workspace, task, options, place, on_event)
     }
 
     /// Runs `agent` again as its own process in the existing workspace
@@ -1245,7 +1248,7 @@ impl Orchestrator {
         id: &str,
         task: &str,
         options: &SpawnOptions<'_>,
-        admission: Option<&Admission>,
+        place: Option<Place<'_>>,
         on_event: impl FnMut(&AgentEvent),
     ) -> Result<(Workspace, RunOutcome)> {
         let workspace = self.workspaces.get_workspace(id)?;
@@ -1262,7 +1265,7 @@ impl Orchestrator {
         } else {
             task
         };
-        self.run_process_lane(supervisor, agent, workspace, task, options, admission, on_event)
+        self.run_process_lane(supervisor, agent, workspace, task, options, place, on_event)
     }
 
     /// The process runtime's run phase: launch the agent CLI in
@@ -1276,7 +1279,7 @@ impl Orchestrator {
         workspace: Workspace,
         task: &str,
         options: &SpawnOptions<'_>,
-        admission: Option<&Admission>,
+        place: Option<Place<'_>>,
         mut on_event: impl FnMut(&AgentEvent),
     ) -> Result<(Workspace, RunOutcome)> {
         let adapter = pact_agents::adapter(agent);
@@ -1331,9 +1334,9 @@ impl Orchestrator {
         // the slot is taken only for the expensive part, and released as
         // soon as the process is gone so the next queued task launches
         // immediately (issue #285).
-        let slot = match admission {
-            Some(admission) => {
-                let waited = admission.acquire_unless(|why| on_event(&AgentEvent::Phase(why.to_string())), || !workspace.path.exists());
+        let slot = match &place {
+            Some(place) => {
+                let waited = place.acquire_unless(|why| on_event(&AgentEvent::Phase(why.to_string())), || !workspace.path.exists());
                 match waited {
                     Some(slot) => Some(slot),
                     None => bail!("workspace {} was removed while it waited in line", workspace.id),
@@ -1440,7 +1443,7 @@ impl Orchestrator {
         workspace: Workspace,
         task: &str,
         coord_name: &str,
-        admission: Option<&Admission>,
+        place: Option<Place<'_>>,
         options: &SpawnOptions<'_>,
         on_event: &mut impl FnMut(&AgentEvent),
     ) -> Result<(Workspace, RunOutcome)> {
@@ -1460,9 +1463,9 @@ impl Orchestrator {
         let marker = self.workspaces.cancel_marker_path(&workspace.id);
         let _ = std::fs::remove_file(&marker);
 
-        let slot = match admission {
-            Some(admission) => {
-                let waited = admission.acquire_unless(|why| on_event(&AgentEvent::Phase(why.to_string())), || !workspace.path.exists());
+        let slot = match &place {
+            Some(place) => {
+                let waited = place.acquire_unless(|why| on_event(&AgentEvent::Phase(why.to_string())), || !workspace.path.exists());
                 match waited {
                     Some(slot) => Some(slot),
                     None => {

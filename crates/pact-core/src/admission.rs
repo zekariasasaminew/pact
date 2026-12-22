@@ -4,6 +4,7 @@
 //! already short of memory, and spaces launches out so a provider does
 //! not see N simultaneous new sessions.
 
+use std::collections::BTreeSet;
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -197,6 +198,8 @@ struct State {
     /// an observation: set when a slot is claimed, so two waiters that
     /// both see room still launch `stagger` apart.
     next_allowed: Instant,
+    /// Numbered places still to be admitted; only the lowest may go.
+    line: BTreeSet<usize>,
 }
 
 /// Shared by every task thread in one `spawn_many` batch.
@@ -216,15 +219,35 @@ const REPORT_INTERVAL: Duration = Duration::from_secs(15);
 
 impl Admission {
     pub fn new(policy: AdmissionPolicy) -> Self {
+        Self::in_order(policy, 0)
+    }
+
+    /// `new` for a batch whose `lanes` launch in index order: the holder
+    /// of `place(Some(i))` is admitted only once every lower place has
+    /// been admitted or dropped (issue #482). Every index below `lanes`
+    /// must be claimed with `place`, or the ones after it wait forever.
+    pub fn in_order(policy: AdmissionPolicy, lanes: usize) -> Self {
         Self {
             policy,
-            state: Mutex::new(State { launches: Vec::new(), next_allowed: Instant::now() }),
+            state: Mutex::new(State { launches: Vec::new(), next_allowed: Instant::now(), line: (0..lanes).collect() }),
             changed: Condvar::new(),
         }
     }
 
     pub fn policy(&self) -> &AdmissionPolicy {
         &self.policy
+    }
+
+    /// A caller's place in line: `Some(index)` in a batch made with
+    /// `in_order`, `None` for no fixed order. Dropping it before it is
+    /// admitted lets the places behind it go.
+    pub fn place(&self, number: Option<usize>) -> Place<'_> {
+        Place { admission: self, number }
+    }
+
+    fn leave_line(&self, number: usize) {
+        self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).line.remove(&number);
+        self.changed.notify_all();
     }
 
     /// Blocks until this caller may launch, then returns a guard whose
@@ -237,12 +260,24 @@ impl Admission {
     /// `acquire`, except that a caller still waiting when `cancelled`
     /// turns true leaves the line with `None` and no slot. `cancelled` is
     /// asked before each decision, so at least every `RECHECK_INTERVAL`.
-    pub fn acquire_unless(&self, mut on_wait: impl FnMut(&str), cancelled: impl Fn() -> bool) -> Option<AdmissionGuard<'_>> {
+    pub fn acquire_unless(&self, on_wait: impl FnMut(&str), cancelled: impl Fn() -> bool) -> Option<AdmissionGuard<'_>> {
+        self.acquire_in_line(None, on_wait, cancelled)
+    }
+
+    fn acquire_in_line(&self, number: Option<usize>, mut on_wait: impl FnMut(&str), cancelled: impl Fn() -> bool) -> Option<AdmissionGuard<'_>> {
         let mut last_report: Option<Instant> = None;
         let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         loop {
             if cancelled() {
                 return None;
+            }
+            if number.is_some_and(|number| state.line.first().is_some_and(|first| *first < number)) {
+                if last_report.is_none_or(|t| t.elapsed() >= REPORT_INTERVAL) {
+                    on_wait("queued: waiting for the lanes before this one to launch");
+                    last_report = Some(Instant::now());
+                }
+                state = self.changed.wait_timeout(state, RECHECK_INTERVAL).unwrap_or_else(|poisoned| poisoned.into_inner()).0;
+                continue;
             }
             let available_mb = available_memory_mb();
             let running = state.launches.len();
@@ -253,7 +288,11 @@ impl Admission {
                     let due = state.next_allowed.max(now);
                     state.next_allowed = due + self.policy.stagger;
                     state.launches.push(due);
+                    if let Some(number) = number {
+                        state.line.remove(&number);
+                    }
                     drop(state);
+                    self.changed.notify_all();
                     if due > now {
                         std::thread::sleep(due - now);
                     }
@@ -309,6 +348,27 @@ impl Admission {
         }
         drop(state);
         self.changed.notify_all();
+    }
+}
+
+/// One caller's place in line, from `Admission::place`.
+pub struct Place<'a> {
+    admission: &'a Admission,
+    number: Option<usize>,
+}
+
+impl<'a> Place<'a> {
+    /// `Admission::acquire_unless`, at this place in line.
+    pub fn acquire_unless(&self, on_wait: impl FnMut(&str), cancelled: impl Fn() -> bool) -> Option<AdmissionGuard<'a>> {
+        self.admission.acquire_in_line(self.number, on_wait, cancelled)
+    }
+}
+
+impl Drop for Place<'_> {
+    fn drop(&mut self) {
+        if let Some(number) = self.number {
+            self.admission.leave_line(number);
+        }
     }
 }
 
@@ -548,6 +608,30 @@ mod tests {
         });
         let reasons = reasons.lock().unwrap();
         assert!(reasons.iter().any(|r| r.contains("1 of 1 agent slots in use")), "got: {reasons:?}");
+    }
+
+    /// Issue #482: a lane that arrives early still waits for the lanes
+    /// before it, and one that fails before launch does not hold up the
+    /// rest.
+    #[test]
+    fn an_ordered_batch_launches_in_index_order_and_skips_a_dropped_place() {
+        let admission = Admission::in_order(policy(4, 0), 3);
+        let order = Mutex::new(Vec::new());
+        let (first, second, third) = (admission.place(Some(0)), admission.place(Some(1)), admission.place(Some(2)));
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let _slot = third.acquire_unless(|_| {}, || false);
+                order.lock().unwrap().push(2);
+            });
+            std::thread::sleep(Duration::from_millis(60));
+            assert!(order.lock().unwrap().is_empty(), "the third lane must wait for the first two");
+            let _slot = first.acquire_unless(|_| {}, || false);
+            order.lock().unwrap().push(0);
+            std::thread::sleep(Duration::from_millis(60));
+            assert_eq!(*order.lock().unwrap(), [0], "the second lane has not launched yet");
+            drop(second);
+        });
+        assert_eq!(*order.lock().unwrap(), [0, 2]);
     }
 
     #[test]
