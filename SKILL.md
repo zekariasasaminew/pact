@@ -87,10 +87,10 @@ pact teardown <workspace-id>
 
 ## Inside a lane: coordination tools
 
-Every lane gets nine MCP tools with no setup: `claim_files`,
+Every lane gets ten MCP tools with no setup: `claim_files`,
 `release_files`, `list_claims`, `send_message`, `check_messages`,
-`request_handoff`, `check_handoffs`, `respond_handoff`, `run_check`. Your
-CLI prefixes them (Claude Code: `mcp__pact-coord__claim_files`; Copilot
+`request_handoff`, `check_handoffs`, `respond_handoff`, `run_check`,
+`wait_for_files`. Your CLI prefixes them (Claude Code: `mcp__pact-coord__claim_files`; Copilot
 CLI: `pact-coord-claim_files`), and the bare name fails lookup, so use the
 name in your own tool list.
 
