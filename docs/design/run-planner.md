@@ -42,6 +42,7 @@ flowchart TD
 - `shared_context` as "conventions every unit must follow verbatim", and long per-file briefs (#305): superseded by #347 and #352, repository facts only and two or three sentence briefs.
 - Balance units by file count (#305): superseded by the arm R prompt, balance by effort, with `balance_warning` advisory only.
 - Shared tree, tree prep and baseline started after planning (#305): superseded by #353, prepared while the planner runs.
+- Rejecting a plan over the automatic unit count: superseded by #486, only an explicit `--max-units` or 16 units is a limit.
 - `--max-units` 8 and `run`'s `--max-concurrent` 2 (#305): superseded by #356, sized from memory and cores, concurrency defaults to the unit count.
 - Verification with `Command::output()` and no timeout (#305): superseded by #410.
 - One repair lane fixing every failure from a 40-line output tail (#362): superseded by #372 and #373, per-unit lanes fed by failing-file excerpts.
@@ -698,3 +699,15 @@ three calls each. The brief now asks for them only if the repository
 configures a tool, and says not to try or search for others. pact does
 not detect the tools itself: the worker reads the repository anyway, and
 a list of linters per language would always be incomplete.
+
+### The automatic unit count is a request, not a limit (issue #486)
+
+Sizing (#356) estimates how many lanes fit at once right now, and
+`validate_plan` rejected any plan above it. On the coupled benchmark
+(#308) a six-unit plan met an estimate of four and was thrown away 62 s
+in, for a second planning attempt. The planner is still asked for the
+sized count, but a plan is rejected on count only above an explicit
+`--max-units`, or above `MAX_AUTO_UNITS` without one. Concurrency stays
+at the sized count, so admission queues the extra lanes, and the run
+says so. The same limit applies to `--plan`, so a saved plan no longer
+fails because the machine has less free memory than when it was made.

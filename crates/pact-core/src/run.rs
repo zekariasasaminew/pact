@@ -881,7 +881,11 @@ impl std::fmt::Display for Verdict {
 
 pub struct RunOptions<'a> {
     pub agent: AgentKind,
+    /// How many units the planner is asked for at most.
     pub max_units: usize,
+    /// A plan with more units than this is rejected. Above `max_units`
+    /// when that figure is pact's own estimate (issue #486).
+    pub unit_limit: usize,
     /// Replaces the plan's own `verify` list when non-empty.
     pub verify: &'a [String],
     /// Reuse a persisted plan instead of calling the planner.
@@ -990,7 +994,7 @@ impl Orchestrator {
                 if plan.task.trim().is_empty() {
                     plan.task = task.to_string();
                 }
-                let problems = validate_plan(&plan, options.max_units);
+                let problems = validate_plan(&plan, options.unit_limit);
                 if !problems.is_empty() {
                     bail!("plan {} cannot run:\n{}", path.display(), problems.iter().map(|p| format!("- {p}")).collect::<Vec<_>>().join("\n"));
                 }
@@ -1033,6 +1037,13 @@ impl Orchestrator {
                 (plan, Planning { attempts, log: Some(log), elapsed }, Some(prepared))
             }
         };
+        if plan.units.len() > options.max_units {
+            planner_events(&AgentEvent::Phase(format!(
+                "the plan has {} units and this machine was sized for {}; lanes past what fits will queue",
+                plan.units.len(),
+                options.max_units
+            )));
+        }
         let mut plan = plan;
         if !options.verify.is_empty() {
             // Recorded on the plan so the persisted file is the whole truth.
@@ -1390,7 +1401,7 @@ impl Orchestrator {
                     }
                     Err(err) => return Err(err.context(format!("the planner produced no usable plan in {attempts} attempt(s)"))),
                 };
-                let problems = validate_plan(&plan, options.max_units);
+                let problems = validate_plan(&plan, options.unit_limit);
                 if problems.is_empty() {
                     return Ok((plan, attempts));
                 }
