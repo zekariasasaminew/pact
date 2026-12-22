@@ -522,20 +522,41 @@ pub fn render_brief(plan: &Plan, unit: &PlanUnit) -> String {
             brief.push_str(&format!("- Check your own work before finishing with `{verify}`, run {RUN_CHECK}.\n"));
         }
     } else {
-        brief.push_str(&format!(
-            "- Run every check (tests, type-check, lint) {RUN_CHECK}, so they do not all run at once. Before finishing, \
-             type-check and lint the files you own and run your own tests through it"
-        ));
-        if let Some(verify) = unit_check {
-            brief.push_str(&format!(", including your unit's check: `{verify}`"));
+        let named = project_checks.iter().map(|c| format!("`{c}`")).collect::<Vec<_>>().join(", ");
+        // Issue #483: ask for type-check and lint only when the plan names one.
+        if project_checks.iter().any(|c| names_type_check_or_lint(c)) {
+            brief.push_str(&format!(
+                "- Run every check (tests, type-check, lint) {RUN_CHECK}, so they do not all run at once. Before finishing, \
+                 type-check and lint the files you own and run your own tests through it"
+            ));
+            if let Some(verify) = unit_check {
+                brief.push_str(&format!(", including your unit's check: `{verify}`"));
+            }
+            brief.push_str(&format!(". pact also runs {named} once on the combined result after every unit finishes.\n"));
+        } else {
+            brief.push_str(&format!(
+                "- Run every check the plan names {RUN_CHECK}, so they do not all run at once. Before finishing, run your own tests through it"
+            ));
+            if let Some(verify) = unit_check {
+                brief.push_str(&format!(", including your unit's check: `{verify}`"));
+            }
+            brief.push_str(&format!(
+                ". pact also runs {named} once on the combined result after every unit finishes. Do not look for, install, or try \
+                 a type checker or linter the plan does not name.\n"
+            ));
         }
-        brief.push_str(&format!(
-            ". pact also runs {} once on the combined result after every unit finishes.\n",
-            project_checks.iter().map(|c| format!("`{c}`")).collect::<Vec<_>>().join(", ")
-        ));
     }
     brief.push_str("- When finished, reply DONE followed by two lines: what you produced and anything left undone.\n");
     brief
+}
+
+/// Issue #483: whether a plan `verify` command is a type-check or lint
+/// command, the only evidence that the repository has one.
+fn names_type_check_or_lint(command: &str) -> bool {
+    let lower = command.to_ascii_lowercase();
+    ["typecheck", "type-check", "type check", "tsc", "mypy", "pyright", "lint", "eslint", "ruff", "pyflakes", "flake8", "clippy", "biome"]
+        .iter()
+        .any(|needle| lower.contains(needle))
 }
 
 /// Everything `pact run` decided and did, for the CLI to print and for
@@ -1794,6 +1815,28 @@ mod tests {
         let no_project_checks = render_brief(&p, &p.units[0]);
         assert!(no_project_checks.contains("Check your own work before finishing with `npx vitest run a`, run only through the `run_check` tool"), "{no_project_checks}");
         assert!(!no_project_checks.contains("pact also runs"), "no promise pact cannot keep:\n{no_project_checks}");
+    }
+
+    /// Issue #483: a plan whose only project check is the test suite must
+    /// not ask for type-check or lint, and must tell workers not to go
+    /// looking for tools the plan does not name. A plan that names a
+    /// type-check or lint keeps the #461 wording.
+    #[test]
+    fn brief_asks_for_type_check_and_lint_only_when_the_plan_names_them() {
+        let mut p = plan(vec![unit("u", &["a.ts"])]);
+        p.verify = vec!["npm test".into()];
+        let tests_only = render_brief(&p, &p.units[0]);
+        assert!(!tests_only.contains("type-check"), "no type checker is named:\n{tests_only}");
+        assert!(!tests_only.contains("lint"), "no linter is named:\n{tests_only}");
+        assert!(tests_only.contains("Run every check the plan names"), "{tests_only}");
+        assert!(tests_only.contains("Do not look for, install, or try a type checker or linter the plan does not name"), "{tests_only}");
+        assert!(tests_only.contains("pact also runs `npm test` once on the combined result"), "{tests_only}");
+
+        p.verify = vec!["npm test".into(), "npx ruff check .".into()];
+        let with_lint = render_brief(&p, &p.units[0]);
+        assert!(with_lint.contains("Run every check (tests, type-check, lint)"), "{with_lint}");
+        assert!(with_lint.contains("type-check and lint the files you own"), "{with_lint}");
+        assert!(!with_lint.contains("Do not look for"), "{with_lint}");
     }
 
     #[test]
