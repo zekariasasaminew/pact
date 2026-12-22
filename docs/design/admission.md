@@ -7,7 +7,7 @@
 The decision is a pure function, `decide(running, policy, available_mb)`:
 
 - If `running >= max_concurrent`, wait for a slot.
-- Otherwise compute `projected_free_mb = available - running * per_lane_reserve_mb` (saturating at zero). If it is below `min_free_mem_mb`, wait for memory.
+- Otherwise subtract `per_lane_reserve_mb` for each running lane from the available memory (saturating at zero), less `settled_lane_mb` for each lane launched 10 s ago or more (#485; zero outside `pact run`). If the result is below `min_free_mem_mb`, wait for memory.
 - Otherwise admit. A `min_free_mem_mb` of 0 skips the memory check; a `per_lane_reserve_mb` of 0 restores the instantaneous check.
 
 `acquire` wraps `decide` in a mutex and condvar loop that re-checks every 5 s, or sooner when a slot is released, and repeats a "queued: ..." phase event at most every 15 s. Claiming a slot also reserves `next_allowed = max(now, next_allowed) + stagger`, so two waiters that both see room still launch `stagger` apart. Zero admissions is a valid state: a machine below the floor keeps lanes queued rather than paging, and Ctrl-C is the escape.
@@ -16,7 +16,7 @@ Defaults, from `AdmissionPolicy::for_runtime`: `max_concurrent` 2, `min_free_mem
 
 The same arithmetic sizes `pact run` plans (#356): `lanes_that_fit` counts the lanes whose reserves fit above the floor, plus one, exactly as `decide` will at launch time. `suggested_units` caps that by logical cores and clamps it to 2..16.
 
-Limits kept on purpose: no cap on a test runner's own parallelism, no coordination across two concurrent `pact` invocations on different repos (each batch has its own `Admission`, except `pact fleet`, which shares one across repositories), and no steady-state governor that pauses a lane that outgrows its reserve. The reserve is a projection and double-counts a lane that has already grown, which errs toward fewer lanes.
+Limits kept on purpose: no cap on a test runner's own parallelism, no coordination across two concurrent `pact` invocations on different repos (each batch has its own `Admission`, except `pact fleet`, which shares one across repositories), and no steady-state governor that pauses a lane that outgrows its reserve. The reserve is a projection and double-counts a lane that has already grown, which errs toward fewer lanes; `pact run` process lanes are the exception (#485).
 
 Concurrent checks, the memory peaks #320 measured, are bounded separately and machine-wide: lanes run their tests, type-checks and lints through pact-coord's `run_check`, which waits for one of `--check-slots` OS-lock slots (default 2) shared by every pact process (#461, see coord.md) and for memory to hold every running check (#480). That is what #320's "cap on concurrent verification commands" proposed; the pause/resume governor is not built.
 
@@ -201,3 +201,28 @@ Only `run` gets the lower figure. It briefs every lane to check through
 nothing but the tool's description keeps their lanes from running a test
 suite in the shell, and 1200 stands. A `run` lane that ignores its brief
 is the residual risk.
+
+### A settled `pact run` lane is not reserved twice (issue #485)
+
+The 450 MiB of #480 is the agent's own size, so once a lane is up most of
+it is missing from the available figure and was subtracted again for the
+rest of the lane's life. Plans were sized for four lanes and then ran
+three: on the `parallel` bench task the fourth waited 95 to 100 s with
+2.5 to 2.8 GB available, in two runs of two (Claude Haiku 5.5,
+2026-12-21, on #308).
+
+18 Claude lanes sampled every 1.5 s held about 180 MB private within 3 s
+of launch and until they ended; the slowest needed 6.6 s to get near its
+own peak, and the largest process tree peaked at 284 MB private. So 10 s
+after its launch a lane's reserve drops by 180 MiB. The 270 that remain
+cover growth to the same 450 ceiling. Lanes that start together still
+hold the full reserve, which is what keeps the floor.
+
+A fixed figure was chosen over reading each lane's process tree at every
+decision: `Admission` knows nothing about processes, and the measured
+size barely varies. An agent CLI larger than 180 MB is still partly
+double-counted, which errs toward fewer lanes.
+
+ACP lanes keep their full reserve because it holds nothing for the shared
+agent, and `spawn-many`, `fleet` and `ui` keep theirs because their lanes
+may start a test suite in the shell at any time (#320).

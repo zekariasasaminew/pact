@@ -185,6 +185,7 @@ pub fn run(args: FleetArgs, repo_flag: Option<&Path>, verbose: bool) -> Result<(
             .per_lane_reserve_mb
             .or(config.default_per_lane_reserve_mb())
             .unwrap_or_else(|| AdmissionPolicy::default_per_lane_reserve_mb(LaneRuntime::Process)),
+        settled_lane_mb: 0,
     };
 
     if args.dry_run {

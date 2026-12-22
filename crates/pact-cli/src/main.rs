@@ -1125,6 +1125,7 @@ fn main() -> Result<()> {
                 per_lane_reserve_mb: per_lane_reserve_mb
                     .or(config.default_per_lane_reserve_mb())
                     .unwrap_or_else(|| pact_core::AdmissionPolicy::default_per_lane_reserve_mb(runtime)),
+                settled_lane_mb: 0,
             };
 
             if !dry_run {
@@ -1342,7 +1343,7 @@ fn main() -> Result<()> {
             let max_units = match max_units {
                 Some(n) => n,
                 None => {
-                    let sizing = pact_core::AdmissionPolicy { max_concurrent: usize::MAX, min_free_mem_mb, stagger: std::time::Duration::ZERO, per_lane_reserve_mb };
+                    let sizing = pact_core::AdmissionPolicy { max_concurrent: usize::MAX, min_free_mem_mb, stagger: std::time::Duration::ZERO, per_lane_reserve_mb, settled_lane_mb: 0 };
                     let available_mb = pact_core::available_memory_mb();
                     let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
                     let units = pact_core::suggested_units(&sizing, available_mb, cores);
@@ -1357,6 +1358,7 @@ fn main() -> Result<()> {
                 min_free_mem_mb,
                 stagger: std::time::Duration::from_millis(stagger_ms.or(config.default_stagger_ms()).unwrap_or(2000)),
                 per_lane_reserve_mb,
+                settled_lane_mb: pact_core::AdmissionPolicy::run_lane_settled_mb(runtime),
             };
             if !dry_run {
                 warn_unattended(kind, &agent_name, safety.as_deref());
