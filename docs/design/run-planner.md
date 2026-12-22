@@ -656,10 +656,14 @@ signatures and schema. A unit may now state `provides`, one entry per
 module. `render_brief` puts every unit's entries into every brief: the
 owner is told to implement its own exactly, the others to code against
 them without waiting. All of them write source files before tests, so
-imports resolve early in the shared tree. A worker whose import is still
-missing at test time waits at most two minutes, then finishes and says
-so: the combined verification and its repair lanes catch a contract that
-was not kept, and an unbounded wait could hang two lanes on each other.
+imports resolve early in the shared tree. A worker that needs another unit's
+files for its tests calls pact-coord's `wait_for_files`, which returns
+when they exist or after two minutes; if one is still missing the worker
+finishes and says so. The combined verification and its repair lanes
+catch a contract that was not kept, and an unbounded wait could hang two
+lanes on each other. The brief first asked for the wait in the worker's
+own shell. On the coupled benchmark Claude Code refused a polling loop on
+Windows, and the lane slept 120 s for files that were already there.
 
 `provides` does not affect `plan_waves`, and pact does not parse the
 entries: they are the planner's words in whatever language the repository

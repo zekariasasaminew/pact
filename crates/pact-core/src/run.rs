@@ -520,9 +520,10 @@ fn contracts_section(plan: &Plan, unit: &PlanUnit) -> String {
     section.push_str("\nWrite your source files first and your tests after them, because other units import your files.");
     if !others.is_empty() {
         section.push_str(
-            " Code against the contracts of the other units without waiting for their files. If a file you import is still missing \
-             when you run your tests, wait for it in your shell for at most two minutes. If it has not appeared by then, finish and \
-             say so: pact checks the combined result. Never create or stub a file another unit owns.",
+            " Code against the contracts of the other units without waiting for their files. Before you run your \
+             tests, call the `wait_for_files` tool of the `pact-coord` MCP server once with every file of another unit they need. It \
+             returns as soon as those files exist, within two minutes; never sleep or poll in your shell. If a file is still missing \
+             then, finish and say so: pact checks the combined result. Never create or stub a file another unit owns.",
         );
     }
     section.push('\n');

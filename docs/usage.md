@@ -286,7 +286,7 @@ pact list                          # [dirty]/[clean] per workspace, plus agent p
 chosen agent CLI (`--agent claude` by default) headlessly -- with a
 generated coordination config giving it `claim_files`/`release_files`/
 `list_claims`/`send_message`/`check_messages`/`request_handoff`/
-`check_handoffs`/`respond_handoff`/`run_check` tools automatically, no extra setup needed -- and
+`check_handoffs`/`respond_handoff`/`run_check`/`wait_for_files` tools automatically, no extra setup needed -- and
 blocks until it finishes, streaming `[init]`/`[coord]`/`[assistant]`/
 `[tool]`/`[other]` lines live and printing a final done/failed summary.
 

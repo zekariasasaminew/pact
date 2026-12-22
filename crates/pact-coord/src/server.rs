@@ -81,6 +81,19 @@ pub struct RunCheckParams {
     pub timeout_seconds: Option<u64>,
 }
 
+/// Longest `wait_for_files` waits, and its default.
+const MAX_FILE_WAIT_SECONDS: u64 = 120;
+const FILE_WAIT_POLL: std::time::Duration = std::time::Duration::from_millis(250);
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct WaitForFilesParams {
+    /// Paths relative to your working directory, e.g. "src/db.py".
+    pub files: Vec<String>,
+    /// Stop waiting after this many seconds. Defaults to 120, the most
+    /// allowed.
+    pub timeout_seconds: Option<u64>,
+}
+
 #[derive(Clone)]
 pub struct CoordServer {
     conn: Arc<Mutex<Connection>>,
@@ -182,6 +195,39 @@ impl CoordServer {
             }),
         );
         text_result(serde_json::to_string_pretty(&report).unwrap_or_else(|e| format!("error serializing result: {e}")))
+    }
+
+    #[tool(
+        description = "Wait until files another agent is writing exist in your working directory. Returns the moment all of them exist, or after timeout_seconds (default 120, the most allowed). Use this instead of sleeping or polling in your shell. Returns JSON with missing (the files that still do not exist, empty on success) and waited_ms."
+    )]
+    async fn wait_for_files(&self, Parameters(params): Parameters<WaitForFilesParams>) -> Result<CallToolResult, McpError> {
+        let timeout_seconds = params.timeout_seconds.unwrap_or(MAX_FILE_WAIT_SECONDS);
+        if timeout_seconds == 0 || timeout_seconds > MAX_FILE_WAIT_SECONDS {
+            return error_result(format!(
+                "error: timeout_seconds must be between 1 and {MAX_FILE_WAIT_SECONDS}, got {timeout_seconds}"
+            ));
+        }
+        if params.files.is_empty() || params.files.iter().any(|file| file.trim().is_empty()) {
+            return error_result("error: files must name at least one path, and no path may be empty".to_string());
+        }
+        let started = std::time::Instant::now();
+        let timeout = std::time::Duration::from_secs(timeout_seconds);
+        let missing = loop {
+            let missing: Vec<&String> = params.files.iter().filter(|file| !self.workspace_root.join(file.trim()).exists()).collect();
+            let left = timeout.saturating_sub(started.elapsed());
+            if missing.is_empty() || left.is_zero() {
+                break missing;
+            }
+            tokio::time::sleep(FILE_WAIT_POLL.min(left)).await;
+        };
+        let report = serde_json::json!({ "missing": missing, "waited_ms": started.elapsed().as_millis() as u64 });
+        log_op(
+            &self.conn.lock().unwrap(),
+            "wait_for_files",
+            &self.agent_id,
+            serde_json::json!({ "files": params.files, "missing": report["missing"], "waited_ms": report["waited_ms"] }),
+        );
+        text_result(report.to_string())
     }
 
     #[tool(
@@ -856,5 +902,34 @@ mod tests {
         let (too_long, _) = check(&server, "echo hi", Some(checks::MAX_TIMEOUT_SECONDS + 1)).await;
         assert_eq!(too_long.is_error, Some(true));
         let _ = std::fs::remove_dir_all(slot_dir);
+    }
+
+    #[tokio::test]
+    async fn wait_for_files_returns_when_the_last_file_lands_and_names_what_is_missing_at_the_timeout() {
+        let root = std::env::temp_dir().join(format!("pact-wait-files-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let (server, slot_dir) = check_server(1);
+        let server = CoordServer { workspace_root: root.clone(), ..server };
+        let wait = |files: &[&str], timeout_seconds| {
+            server.wait_for_files(Parameters(WaitForFilesParams { files: files.iter().map(|f| f.to_string()).collect(), timeout_seconds }))
+        };
+        std::fs::write(root.join("a.py"), "").unwrap();
+        let started = std::time::Instant::now();
+        let write_later = async {
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+            std::fs::write(root.join("b.py"), "").unwrap();
+        };
+        let (landed, ()) = tokio::join!(wait(&["a.py", "b.py"], None), write_later);
+        let landed: serde_json::Value = serde_json::from_str(result_text(&landed.unwrap())).unwrap();
+        assert_eq!(landed["missing"], serde_json::json!([]));
+        assert!(landed["waited_ms"].as_u64().unwrap() >= 300, "{landed}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(10), "it must return when the file lands");
+
+        let absent: serde_json::Value = serde_json::from_str(result_text(&wait(&["a.py", "never.py"], Some(1)).await.unwrap())).unwrap();
+        assert_eq!(absent["missing"], serde_json::json!(["never.py"]));
+        assert_eq!(wait(&[], None).await.unwrap().is_error, Some(true));
+        assert_eq!(wait(&["a.py"], Some(MAX_FILE_WAIT_SECONDS + 1)).await.unwrap().is_error, Some(true));
+        let _ = std::fs::remove_dir_all(slot_dir);
+        let _ = std::fs::remove_dir_all(root);
     }
 }
