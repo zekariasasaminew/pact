@@ -32,7 +32,9 @@ planner session reads the repository and splits the task into
 file-disjoint units; pact validates the plan mechanically (no file owned
 by two units, repo-relative paths, unique names, at most `--max-units`,
 which defaults to what this machine can run at once: the lanes that fit
-by memory under the admission policy, capped by logical cores, 2 to 16)
+by memory under the admission policy, capped by logical cores, 2 to 16;
+without the flag a plan over that size, up to 16 units, still runs and
+the extra lanes queue)
 and sends violations back to the planner up to `--plan-retries` times;
 renders one brief per unit (the task verbatim, its files, the planner's
 few sentences, the plan's shared conventions, and the rules workers kept

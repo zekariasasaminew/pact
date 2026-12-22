@@ -240,6 +240,17 @@ fn run_dry_run_plans_and_persists_but_spawns_nothing() {
     assert!(explicit.status.success(), "{}", stderr(&explicit));
     assert!(!stdout(&explicit).contains("sizing:"), "an explicit --max-units is not second-guessed:\n{}", stdout(&explicit));
 
+    // Issue #486: the automatic count is an estimate, so a plan over it still runs; an explicit one is a limit.
+    let three = serde_json::json!(["a", "b", "c"].map(|n| serde_json::json!({ "name": n, "files": [format!("{n}.txt")], "brief": "write it" })));
+    let reply = write_reply(&shim, &plan_reply(three, None));
+    let sized_at_two = pact(&repo, &shim, Some(&reply), &["run", "--agent", "copilot", "--dry-run", "--min-free-mem-mb", "1", "--per-lane-reserve-mb", "10000000", "Add files"]);
+    assert!(sized_at_two.status.success(), "{}", stderr(&sized_at_two));
+    let text = stdout(&sized_at_two);
+    assert!(text.contains("plan: 3 units (1 planner attempt, "), "{text}");
+    assert!(text.contains("the plan has 3 units and this machine was sized for 2"), "{text}");
+    let limited = pact(&repo, &shim, Some(&reply), &["run", "--agent", "copilot", "--dry-run", "--max-units", "2", "--plan-retries", "0", "Add files"]);
+    assert!(!limited.status.success() && stderr(&limited).contains("at most 2 are allowed"), "{}", stderr(&limited));
+
     cleanup(&repo);
     cleanup(&shim);
 }

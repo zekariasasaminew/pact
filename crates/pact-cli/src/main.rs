@@ -444,7 +444,9 @@ enum Command {
         /// slowest unit sets the batch's wall-clock, so more, smaller
         /// units are usually faster. Default: sized to this machine, as
         /// many lanes as fit by memory under the admission policy, capped
-        /// by logical cores, between 2 and 16.
+        /// by logical cores, between 2 and 16. Without this flag a plan
+        /// slightly over that size still runs, up to 16 units, and the
+        /// extra lanes queue.
         #[arg(long)]
         max_units: Option<usize>,
 
@@ -1340,6 +1342,7 @@ fn main() -> Result<()> {
                 .unwrap_or_else(|| pact_core::AdmissionPolicy::default_run_lane_reserve_mb(runtime));
             // Issue #356: unless told otherwise, ask the planner for as many
             // units as this machine can run at once, and let that many run.
+            let unit_limit = max_units.unwrap_or(pact_core::MAX_AUTO_UNITS);
             let max_units = match max_units {
                 Some(n) => n,
                 None => {
@@ -1379,6 +1382,7 @@ fn main() -> Result<()> {
             let run_options = pact_core::run::RunOptions {
                 agent: kind,
                 max_units,
+                unit_limit,
                 verify: &verify,
                 plan_path: plan.as_deref(),
                 dry_run,
